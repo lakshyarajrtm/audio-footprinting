@@ -1,141 +1,60 @@
+from pathlib import Path
 
-from __future__ import annotations
-from dataclasses import dataclass
-import struct
+import librosa
+import numpy as np
 
-@dataclass
-class WavHead:
-    chunk_id: str
-    chunk_size : int
-    format: str
-    subchunk1_id: str
-    subchunk1_size: int
-    audio_format: int
-    num_channels: int
-    sample_rate: int
-    byte_rate: int
-    block_align: int
-    bits_per_sample: int
 
-    @classmethod
-    def from_bytes(cls, content: bytes):
-        unpacked = struct.unpack('<4sI4s4sIHHIIHH', content)
-        return cls(
-            chunk_id=unpacked[0].decode('ascii', errors='ignore'),
-            chunk_size=unpacked[1],
-            format=unpacked[2].decode('ascii', errors='ignore'),
-            subchunk1_id=unpacked[3].decode('ascii', errors='ignore'),
-            subchunk1_size=unpacked[4],
-            audio_format=unpacked[5],
-            num_channels=unpacked[6],
-            sample_rate=unpacked[7],
-            byte_rate=unpacked[8],
-            block_align=unpacked[9],
-            bits_per_sample=unpacked[10]
-        )
-    
-@dataclass
-class WavData:
-    subchunk2_id: str
-    subchunk2_size: int
+SUPPORTED_EXTENSIONS = {".wav", ".wave", ".mp3"}
 
-    @classmethod
-    def from_bytes(cls, content: bytes):
-        if len(content) != 8:
-            raise ValueError("A wave chunk header must contain exactly 8 bytes.")
 
-        chunk_id, chunk_size = struct.unpack("<4sI", content)
+def load_audio(
+    file_path: str | Path,
+    target_sample_rate: int = 16_000,
+) -> tuple[np.ndarray, int|float]:
+    """
+    Decode a WAV or MP3 file.
 
-        return cls(
-            subchunk2_id=chunk_id.decode("ascii"),
-            subchunk2_size=chunk_size
+    Returns:
+        audio:
+            One-dimensional mono float32 array, normally in [-1, 1].
+
+        sample_rate:
+            The output sample rate. This equals target_sample_rate.
+    """
+    path = Path(file_path)
+
+    if not path.exists():
+        raise FileNotFoundError(f"Audio file not found: {path}")
+
+    if not path.is_file():
+        raise ValueError(f"Path is not a file: {path}")
+
+    extension = path.suffix.lower()
+
+    if extension not in SUPPORTED_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported format {extension!r}. "
+            f"Supported formats: {sorted(SUPPORTED_EXTENSIONS)}"
         )
 
-class WavParser:
-    def __init__(self, file_path):
-        self.file_path = file_path
-        self.head = self._load_head()
-        self.data, offset = self._load_data()
-        self.samples = self._load_samples(offset)
+    try:
+        audio, sample_rate = librosa.load(
+            path,
+            sr=target_sample_rate,
+            mono=True,
+            dtype=np.float32,
+        )
+    except Exception as error:
+        raise RuntimeError(f"Could not decode {path}: {error}") from error
 
+    if audio.size == 0:
+        raise ValueError(f"Audio file contains no samples: {path}")
 
-    @property
-    def block_align(self):
-        return self.head.block_align if self.head else 0
+    if not np.all(np.isfinite(audio)):
+        raise ValueError(f"Audio contains NaN or infinite values: {path}")
 
-    @property
-    def bytes_per_sample(self):
-        return (self.head.bits_per_sample + 7) // 8 if self.head else 0
+    return audio, sample_rate
 
-    @property
-    def num_channels(self):
-        return self.head.num_channels if self.head else 0
-
-    @property
-    def byte_rate(self):
-        return self.head.byte_rate if self.head else 0
-
-    @property
-    def sample_rate(self):
-        return self.head.sample_rate if self.head else 0
-
-    @property
-    def num_samples(self):
-        return self.data.subchunk2_size // (self.num_channels * self.bytes_per_sample)
-
-    def _load_head(self):
-            try:
-                with open(self.file_path, "rb") as file:
-                    content = file.read(36)
-                head = WavHead.from_bytes(content)
-                if head.format != "WAVE":
-                    raise TypeError("Not a valid wave file format.")
-                return head
-            except FileNotFoundError:
-                raise FileNotFoundError(f"Could not find the audio file at: {self.file_path}.")
-            except struct.error as e:
-                raise ValueError(f"The file header is corrupted or too short: {e}.")
-    
-    def _load_data(self):
-        with open(self.file_path, "rb") as file:
-            file.seek(12)
-            while True:
-                content = file.read(8)
-                if len(content) < 8:
-                    raise ValueError("Wave file does not contain a data chunk.")
-                chunk = WavData.from_bytes(content)
-                if chunk.subchunk2_id == "data":
-                    return chunk, file.tell()
-                file.seek(chunk.subchunk2_size + (chunk.subchunk2_size % 2), 1)
-
-
-    def _load_samples(self, offset):
-        try:
-            with open(self.file_path, "rb") as file:
-                file.seek(offset)
-                raw_data = file.read()
-        except FileNotFoundError:
-            raise FileNotFoundError(f"Could not find the audio file at: {self.file_path}.")
-        bps = self.bytes_per_sample
-        if bps not in (1, 2, 3, 4):
-            raise ValueError(f"Unsupported bytes per sample: {bps}")
-        is_signed = bps > 1
-        samples = [
-            int.from_bytes(raw_data[i:i+bps], byteorder="little", signed=is_signed)
-            for i in range(0, len(raw_data) - bps + 1, bps)
-        ]
-        if self.num_channels == 1:
-            return samples
-        elif self.num_channels >= 2:
-            nc = self.num_channels
-            return [
-                sum(samples[i:i+nc]) / nc 
-                for i in range(0, len(samples) - nc + 1, nc)
-            ]
-        else:
-            raise ValueError("File is not parsed correctly: invalid number of channels.")
-
-                
 
 
 
