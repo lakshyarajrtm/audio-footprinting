@@ -1,248 +1,53 @@
 # Noise-Robust Audio Recognition
 
-A research-oriented, Shazam-style audio fingerprinting system for identifying short music excerpts in loud background noise while avoiding false identification of unknown audio.
-
-The project begins with a landmark-based fingerprinting baseline inspired by Avery Wang's 2003 paper, *An Industrial-Strength Audio Search Algorithm*. After reproducing the baseline, the project will evaluate changes to peak selection, hashing, confidence scoring, and unknown-query rejection.
-
-## Research question
-
-> How can a landmark-based audio-recognition system maintain reliable identification under loud background noise while minimizing false identification of audio that is not present in its catalogue?
-
-## Objectives
-
-- Implement a reproducible landmark-fingerprinting baseline.
-- Recognize short excerpts taken from recordings in a fixed catalogue.
-- Reject unknown songs, speech, environmental noise, and noise-only inputs.
-- Measure performance at multiple query durations and signal-to-noise ratios.
-- Compare confidence and rejection strategies.
-- Introduce one change at a time and measure whether it improves the baseline.
-
-## System overview
-
-```text
-Audio file
-    |
-    v
-Decode, convert to mono, and resample
-    |
-    v
-Short-Time Fourier Transform (STFT)
-    |
-    v
-Log-magnitude spectrogram
-    |
-    v
-Local spectral-peak detection
-    |
-    v
-Time-frequency constellation map
-    |
-    v
-Anchor-target peak pairing
-    |
-    v
-Hashes: (frequency_1, frequency_2, delta_time)
-    |
-    v
-Inverted fingerprint index
-    |
-    v
-Hash matching and time-offset voting
-    |
-    v
-Confidence test
-    |
-    +----> Identified track
-    |
-    +----> Unknown / insufficient evidence
-```
-
-## Planned project structure
-
-```text
-audio-recognition/
-├── audio.py          # WAV/MP3 decoding, mono conversion, resampling
-├── spectrogram.py    # educational STFT and log-magnitude conversion
-├── peaks.py          # local peak detection and constellation maps
-├── fingerprint.py    # target zones, peak pairing, and hashes
-├── index.py          # catalogue indexing and persistence
-├── recognize.py      # hash lookup and time-offset voting
-├── confidence.py     # confidence scoring and unknown rejection
-├── evaluate.py       # datasets, noisy queries, metrics, and experiments
-├── tests/
-│   ├── test_audio.py
-│   ├── test_stft.py
-│   ├── test_peaks.py
-│   ├── test_fingerprint.py
-│   └── test_matching.py
-└── README.md
-```
-
-## Initial signal-processing configuration
-
-These are baseline values, not final optimized parameters.
-
-| Parameter | Initial value |
-|---|---:|
-| Output channels | Mono |
-| Sample rate | 16,000 Hz |
-| Sample representation | `float32` |
-| STFT window | Hann |
-| Frame length | 1,024 samples |
-| Hop length | 256 samples |
-| FFT length | 1,024 samples |
-| Spectrogram floor | -80 dB |
-| Query durations | 3, 5, and 10 seconds |
-
-At 16 kHz with a 1,024-point FFT, the frequency-bin spacing is 15.625 Hz. A hop of 256 samples advances the analysis by 16 ms per time frame.
+A Python baseline for identifying short audio excerpts against a local catalogue and rejecting queries with insufficient matching evidence. It implements landmark fingerprinting inspired by Avery Wang’s [An Industrial-Strength Audio Search Algorithm](https://labrosa.ee.columbia.edu/~dpwe/papers/Wang03-shazam.pdf).
 
 ## Setup
 
-Create a virtual environment:
+Python 3.10 or newer is required.
 
-```bash
+```sh
 python3 -m venv .venv
 source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
-Install the initial dependencies:
+## Usage
 
-```bash
-python3 -m pip install --upgrade pip
-python3 -m pip install numpy scipy librosa soundfile matplotlib pytest
+Place WAV or MP3 recordings you’re authorized to use in `songs/`. The index scans the directory recursively and uses each relative filename as the track ID. Rebuilding replaces the database after the new catalogue has been built successfully.
+
+```sh
+python Main.py index songs catalogue.sqlite
+python Main.py recognize catalogue.sqlite data/query.wav
+python Main.py evaluate catalogue.sqlite data/queries.jsonl --output report.json
+python Main.py plot data/query.wav spectrogram.png
+python -m pytest -q
 ```
 
-## Audio loading
+Recognition prints JSON. The `track` field is the accepted catalogue path or `null` for a rejected query. The result includes the strongest candidate, estimated alignment in seconds, winning and runner-up votes, and query fingerprint count. Coverage measures the share of query fingerprints voting for the candidate at its strongest alignment bin.
 
-Catalogue tracks and queries may be stored as WAV or MP3, but both must be converted to the same internal format before fingerprinting:
+## Baseline
 
-```text
-WAV or MP3 -> decoded samples -> mono -> 16 kHz -> float32
+1. Decode to mono 16 kHz `float32` without waveform peak normalization.
+2. Compute a Hann-windowed STFT using 1,024-sample frames and 256-sample hops. Convert magnitudes to relative dB with a −80 dB floor.
+3. Select local spectral peaks from approximately 94 Hz to 5 kHz and pair each anchor with up to eight later peaks in its target zone.
+4. Index each landmark key, `(anchor_frequency_bin, target_frequency_bin, delta_frames)`, with the catalogue track and anchor frame in SQLite.
+5. Match landmark keys and vote for catalogue offsets. Combine votes within one frame of each offset and rank tracks by their strongest alignment.
+6. Reject weak or ambiguous results using minimum votes, coverage, and winner-to-runner-up ratio. Defaults are 12 votes, 0.02 coverage, and a 1.5 ratio. Use the matching flags on both `recognize` and `evaluate` to try other thresholds.
+
+## Evaluation
+
+Use a JSONL manifest with paths relative to the manifest directory. Set `expected_track` to a catalogue-relative path for known audio or `null` for unknown audio. Specify a noise file and target SNR for mixed queries. Supply either a noise offset or a seed for reproducible noise selection.
+
+```jsonl
+{"source":"../songs/track.wav","expected_track":"track.wav","offset_seconds":12,"duration_seconds":5}
+{"source":"../songs/track.wav","expected_track":"track.wav","offset_seconds":12,"duration_seconds":5,"noise":"crowd.wav","snr_db":-5,"seed":42,"condition":"crowd"}
+{"source":"held-out.wav","expected_track":null,"offset_seconds":7,"duration_seconds":5,"condition":"unknown music"}
+{"source":"crowd.wav","expected_track":null,"duration_seconds":5,"condition":"noise only"}
 ```
 
-Codec decoding should use a tested library. WAV parsing may also be implemented separately as a learning exercise, but custom MP3 decoding is outside the scope of this project.
+The report records the selected noise offsets, thresholds, per-query outcomes and latency, index size, and true identification and false acceptance rates grouped by duration, SNR, and condition. A rate is `null` when its group has no applicable queries.
 
-Avoid applying per-file waveform peak normalization in the loader. Decoding, experimental noise mixing, and normalization should remain separate so that controlled signal-to-noise ratios are not accidentally changed.
+For a music benchmark, build a fixed catalogue and generate 3-, 5-, and 10-second excerpts at clean, +10, +5, 0, −5, and −10 dB conditions. Include held-out songs, speech, environmental audio, and noise-only cases. Select thresholds on a validation manifest and evaluate the chosen settings on a separate test manifest with disjoint unknown tracks and noise recordings. Keep the manifests and threshold settings with your results.
 
-## Dataset protocol
-
-FreeTZAN can provide an initial 1,200-track music collection:
-
-| Split | Intended use |
-|---|---|
-| 1,000 training tracks | Fingerprinted catalogue |
-| 100 validation tracks | Unknown songs for selecting rejection thresholds |
-| 100 test tracks | Unknown songs for final evaluation |
-
-Known queries are generated by taking short excerpts from catalogue tracks. Unknown queries come from held-out tracks that are never inserted into the fingerprint database.
-
-Background noise should come from separate noise datasets such as MUSAN or ESC-50. Noise recordings used for final testing must not be reused while selecting parameters.
-
-### Query conditions
-
-- Clean excerpts
-- Environmental noise
-- Speech or crowd noise
-- Competing music
-- Noise-only input
-- Unknown music
-- Signal-to-noise ratios of `+10`, `+5`, `0`, `-5`, and `-10` dB
-
-Every generated query should record its source track, offset, duration, noise file, SNR, and random seed in an experiment manifest.
-
-## Evaluation outcomes
-
-Each query must produce one of the following outcomes:
-
-```text
-Known song   -> correct identification
-Known song   -> incorrect identification
-Known song   -> rejected as unknown
-Unknown audio -> correctly rejected
-Unknown audio -> falsely identified
-```
-
-The two primary metrics are:
-
-- **True identification rate:** proportion of known queries assigned to the correct catalogue track.
-- **False acceptance rate:** proportion of unknown queries incorrectly assigned to a catalogue track.
-
-Additional measurements include known-query rejection rate, incorrect identification rate, query latency, fingerprint count, and index size.
-
-## Development roadmap
-
-### Phase 1: Audio and STFT
-
-- [ ] Load MP3 and PCM WAV files.
-- [ ] Convert audio to mono 16 kHz `float32` samples.
-- [ ] Implement an educational STFT using `numpy.fft.rfft`.
-- [ ] Verify a 440 Hz sine wave is detected near 437.5 Hz.
-- [ ] Compare the custom STFT with SciPy.
-- [ ] Plot a log-magnitude music spectrogram.
-
-### Phase 2: Constellation map
-
-- [ ] Detect local maxima in the spectrogram.
-- [ ] Remove peaks outside the chosen frequency range.
-- [ ] Plot detected peaks over the spectrogram.
-- [ ] Measure and document peak density.
-
-### Phase 3: Fingerprinting
-
-- [ ] Pair each anchor peak with future peaks inside a target zone.
-- [ ] Generate `(frequency_1, frequency_2, delta_time)` hashes.
-- [ ] Store each hash with its track ID and anchor time.
-- [ ] Test deterministic fingerprint generation.
-
-### Phase 4: Recognition
-
-- [ ] Fingerprint an incoming query.
-- [ ] Retrieve matching hashes from the inverted index.
-- [ ] Vote using `(track_id, database_time - query_time)`.
-- [ ] Rank candidates by their strongest consistent offset.
-- [ ] Correctly identify a clean five-second excerpt from ten tracks.
-
-### Phase 5: Rejection and evaluation
-
-- [ ] Add a minimum confidence threshold.
-- [ ] Reject held-out songs and noise-only queries.
-- [ ] Generate reproducible noisy queries.
-- [ ] Evaluate performance by query duration and SNR.
-- [ ] Freeze the result as Baseline V1.
-
-### Phase 6: Research modifications
-
-- [ ] Identify a specific baseline failure.
-- [ ] State a testable hypothesis.
-- [ ] Change one component at a time.
-- [ ] Compare against the frozen baseline.
-- [ ] Report both improvements and regressions.
-
-Potential experiments include adaptive peak thresholds, different target zones, different fan-out values, improved confidence scores, and second-stage candidate verification.
-
-## Baseline completion criterion
-
-The first milestone is complete when the system can:
-
-1. Fingerprint at least 100 catalogue tracks.
-2. Identify clean five-second excerpts reliably.
-3. Demonstrate a clear time-offset voting peak for correct matches.
-4. Reject at least some held-out tracks instead of always returning a match.
-5. Reproduce the same results from a saved experiment configuration.
-
-## Research discipline
-
-- Keep dataset preparation separate from recognition code.
-- Save all parameter values with every experiment.
-- Use validation data to select thresholds.
-- Do not tune using the final test set.
-- Freeze the baseline before testing improvements.
-- Change one major variable at a time.
-- Keep negative results; they are part of the research outcome.
-
-## Reference
-
-Avery Li-Chun Wang, *An Industrial-Strength Audio Search Algorithm*, Proceedings of ISMIR, 2003.
-
-<https://labrosa.ee.columbia.edu/~dpwe/papers/Wang03-shazam.pdf>
-
+The automated tests use a 100-recording synthetic catalogue to exercise decoding, STFT, offset recovery, rejection, and reproducible noise mixing. The project does not include a music catalogue or claim measured performance on one.

@@ -35,10 +35,12 @@ def magnitude_db(
     magnitude = np.abs(complex_stft)
 
     # Convert relative to the strongest magnitude.
-    reference = max(float(magnitude.max()), 1e-10)
+    reference = float(magnitude.max())
+    if reference == 0:
+        return np.full_like(magnitude, minimum_db)
 
     decibels = 20.0 * np.log10(
-        np.maximum(magnitude, 1e-10) / reference
+        np.maximum(magnitude / reference, 1e-10)
     )
 
     return np.maximum(decibels, minimum_db)

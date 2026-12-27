@@ -5,3 +5,6 @@ __pycache__/
 
 songs/
 data/
+.venv/
+.pytest_cache/
+*.sqlite
